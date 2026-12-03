@@ -51,12 +51,19 @@ road_edges = [chaikin_keep_corners(P) for P in _raw]
 SMOOTH_DEV = max([max_deviation(a, b) for a, b in zip(road_edges, _raw)] or [0.0])
 log(f"道路邊線 Chaikin 平滑完成，最大偏移 {SMOOTH_DEV:.3f} m")
 
-# ---- 3. 行政區反查（國土測繪中心 TownVillagePointQuery）----
+# ---- 3. 行政區反查＋國土利用現況＋圖臺直連（國土測繪中心免申請 API）----
 ADMIN = {}
-try:
-    _t = S.get(f"https://api.nlsc.gov.tw/other/TownVillagePointQuery/{A.lon}/{A.lat}/4326", timeout=20).text
-    for k in ("ctyName", "townName", "villageName", "sectName", "officeName"):
-        m = re.search(f"<{k}>(.*?)</{k}>", _t); ADMIN[k] = m.group(1) if m else ""
-    log("行政區", ADMIN)
-except Exception as ex:
-    log("行政區查詢失敗", ex)
+LAND_USE = {}
+WEBMAP_URL = nlsc_services.webmap_url(A.lat, A.lon, zoom=18, basemap="PHOTO2_B", overlay="DMAPS")
+if not A.cache:
+    try:
+        ADMIN = nlsc_services.admin_query(A.lat, A.lon, household=False)
+        log("行政區", ADMIN)
+    except Exception as ex:
+        log("行政區查詢失敗", ex)
+    try:
+        LAND_USE = nlsc_services.land_use_query(A.lat, A.lon)
+        if LAND_USE:
+            log("國土利用現況", LAND_USE.get("Lname_C1", ""), LAND_USE.get("Lname_C2", ""), LAND_USE.get("Lname_C3", ""))
+    except Exception as ex:
+        log("國土利用現況查詢失敗", ex)

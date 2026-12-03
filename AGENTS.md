@@ -110,7 +110,8 @@
 
 | 工具路徑 | 功能說明 | 產出與主要規範文件 |
 |---|---|---|
-| `tools/site_basemap/site_basemap.py` | 輸入案址經緯度 → 產出 TWD97 現況平面線稿 DXF | `render_dxf.py` 產 PNG 檢核；`docs/現況平面底圖作業流程.md` |
+| `tools/site_basemap/site_basemap.py` | 輸入案址經緯度或 `--road-cross` → 產出 TWD97 現況平面線稿 DXF（支援 `--native-3826` 與 `--overlays`） | `render_dxf.py` 產 PNG 檢核；`docs/現況平面底圖作業流程.md` |
+| `tools/site_basemap/nlsc_services.py` | **NLSC 免申請圖資與開放 API 統一工具**：基地現況 `profile`（TWD97/行政區/國土利用/圖臺連結）、官方交叉路口 `intersection`、地段 `sections`、村里 KML `villages`、1/1000 地形圖 `topo01k`、抓圖 `fetch`（含原生 TWD97 `PHOTO3826`／坡度／等高線） | `docs/NLSC免申請圖資服務整合.md`；自測 `tools/selftest/nlsc_services_selftest.py` |
 | `tools/a3_sheet/make_sheet.py` | **A3 出圖標準工具**：套用 DWT 圖框、非矩形視口、出 DWG/PDF | 優先於舊版；搭配 `tools/a3_sheet/check_delivery.py` |
 | `tools/a3_sheet/check_delivery.py` | **交件強制品管檢核器**：檢查 E1~E18（bbox 壓字、疊字碰撞、顏色線粗、出圖型式） | 退出碼必須為 0 方可交件；見 §6 |
 | `tools/acad/acc.py` | CAD 轉檔／出圖統一入口：DWT/DWG→DXF（`todxf`）、DXF→DWG（`to_dwg`）、DXF→DWG+PDF（`publish`）；後端由 `CIVIL_AI_CAD_BACKEND` 選 `ocs`（**預設**，OpenCADStudio，含 SHX 中文與 CTB 絕對路徑出圖）／`cadcraft`（退路：`accoreconsole` 或 `cadcraft-cli`）。OCS 回報 `missing_fonts` 會在 stderr 警告；出圖後仍須目視 PDF 中文 | 專案出圖型式預設使用 `tools/acad/plot/monochrome.ctb`；後端差異見 `docs/環境需求與自動配置.md` §8.7、切換紀錄見 `docs/CAD引擎選型_OpenCADStudio與CADCraft.md` §13 |

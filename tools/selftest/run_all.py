@@ -145,6 +145,12 @@ TESTS = [
         "what": "預算費率核心（對真實預算書）",
     },
     {
+        "id": "nlsc-services",
+        "cmd": ["tools/selftest/nlsc_services_selftest.py"],
+        "globs": ["tools/site_basemap/", "tools/cadastral/", "tools/selftest/"],
+        "what": "NLSC 免申請圖資與開放 API 整合（離線 mock＋CLI 冒煙）",
+    },
+    {
         "id": "portable-paths",
         "cmd": ["tools/selftest/check_portable_paths.py"],
         "globs": [""],  # 任何改動都跑：文件與程式都可能寫死路徑；本身只要約 0.1 秒

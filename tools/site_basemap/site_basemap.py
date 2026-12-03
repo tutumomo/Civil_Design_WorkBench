@@ -7,20 +7,37 @@ sys.path[:0] = [os.path.dirname(os.path.abspath(__file__)), os.path.dirname(os.p
 from project_paths import ROOT  # noqa: E402
 from drawing_rules import (H_BODY, H_NOTE, H_TITLE, model_h, require_standard_scale,
                            add_plot_layer, tag_plot_style, PLAN_LAYER_COLORS, PLAN_LAYERS_OFF)
-from nlsc import fetch_twd97, to97, from97, S
+from nlsc import fetch_twd97, fetch_twd97_native, fetch_preset, to97, from97, S
+import nlsc_services
 from geomtools import smooth_mask, contours, regularize, despeckle, chaikin_keep_corners, max_deviation
 from PIL import Image
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--lat", type=float, required=True); ap.add_argument("--lon", type=float, required=True)
+ap.add_argument("--lat", type=float, default=None); ap.add_argument("--lon", type=float, default=None)
+ap.add_argument("--road-cross", default=None,
+                help="改以 NLSC 官方交叉路口定位，格式「縣市,鄉鎮區,路名,交叉路名」（可省略 --lat/--lon）")
 ap.add_argument("--name", required=True, help="案名，用於資料夾與檔名")
 ap.add_argument("--width", type=float, default=360); ap.add_argument("--height", type=float, default=220)
 ap.add_argument("--scale", type=int, default=1000, help="出圖比例分母，用於比例尺註記與字高")
 ap.add_argument("--out", default=None); ap.add_argument("--no-osm", action="store_true")
 ap.add_argument("--cache", default=None, help="重用此資料夾已下載的底圖影像（離線：不連 NLSC/OSM）")
+ap.add_argument("--native-3826", action="store_true",
+                help="正射底圖改用 NLSC 原生 TWD97-121 WMTS（PHOTO3826，無 Mercator 變形）")
+ap.add_argument("--overlays", default="",
+                help="額外疊加之 NLSC 免申請圖層，逗號分隔（如 landsect,contour,slope30,luimap,b5000,TOPO01K_B24）")
 ap.add_argument("--bldg-shp", default=str(ROOT / "data" / "臺中市建物"),
                 help="官方建物 SHP 檔或資料夾（臺中市建物GIS圖資，TWD97 TM2）；有資料就優先用，否則退回電子地圖")
 A = ap.parse_args()
+if A.road_cross and (A.lat is None or A.lon is None):
+    _parts = [p.strip() for p in A.road_cross.split(",") if p.strip()]
+    if len(_parts) < 3:
+        ap.error("--road-cross 格式須為「縣市,鄉鎮區,路名[,交叉路名]」")
+    _rc = nlsc_services.find_intersection(_parts[0], _parts[1], _parts[2], _parts[3] if len(_parts) > 3 else None)
+    if not _rc["matches"]:
+        raise SystemExit(f"NLSC 查無交叉路口：{A.road_cross}")
+    A.lat, A.lon = _rc["matches"][0]["lat"], _rc["matches"][0]["lon"]
+if A.lat is None or A.lon is None:
+    ap.error("必須提供 --lat 與 --lon，或改用 --road-cross")
 require_standard_scale(A.scale)                   # 出圖規定：須用標準比例尺
 RES = 0.10
 OUT = A.out or str(ROOT / "out" / A.name); os.makedirs(OUT, exist_ok=True)
@@ -41,12 +58,30 @@ if A.cache:                       # 離線重用已下載底圖：不連 NLSC、
         shutil.copy(os.path.join(A.cache, f), os.path.join(OUT, f))
     log(f"cache mode: {A.cache}  size={ortho.size}")
 else:
-    ortho = fetch_twd97("PHOTO2", 19, "RGB", E0, N0, E1, N1, RES, log)        # z19 原生，z20 僅插值
+    if A.native_3826:
+        ortho = fetch_twd97_native("PHOTO3826", 13, "RGB", E0, N0, E1, N1, RES, log)
+    else:
+        ortho = fetch_twd97("PHOTO2", 19, "RGB", E0, N0, E1, N1, RES, log)        # z19 原生，z20 僅插值
     land = fetch_twd97("LAND_OPENDATA", 20, "RGBA", E0, N0, E1, N1, RES, log)
     emap = fetch_twd97("EMAPX99", 19, "RGB", E0, N0, E1, N1, RES, log)        # 無文字電子地圖：建物/道路
     ortho.save(os.path.join(OUT, "ortho_PHOTO2_TWD97.jpg"), quality=92)
     land.save(os.path.join(OUT, "cadastral_LAND_TWD97.png"))
     emap.save(os.path.join(OUT, "emap_EMAPX99_TWD97.png"))
+
+EXTRA_OVERLAYS = []
+if A.overlays and not A.cache:
+    for _ov in [x.strip() for x in A.overlays.split(",") if x.strip()]:
+        try:
+            _im, _sp = fetch_preset(_ov, E0, N0, E1, N1, max(RES, 0.20), log=log)
+            _fn = f"overlay_{_sp['layer']}_TWD97{_sp['ext']}"
+            _p = os.path.join(OUT, _fn)
+            if _sp["ext"] == ".jpg":
+                _im.convert("RGB").save(_p, quality=90)
+            else:
+                _im.save(_p)
+            EXTRA_OVERLAYS.append((_sp["dxf_layer"], _fn, _im, _sp["layer"]))
+        except Exception as _ex:
+            log("額外圖層略過", _ov, _ex)
 
 # ---- 電子地圖分類（配色見踩坑紀錄 C）----
 E = np.asarray(emap).astype(int)
@@ -118,6 +153,11 @@ for k in PLAN_LAYERS_OFF: doc.layers.get(k).off()
 msp = doc.modelspace()
 for lay, f, img in [("00_正射影像_NLSC", "ortho_PHOTO2_TWD97.jpg", ortho), ("01_公有地地籍影像", "cadastral_LAND_TWD97.png", land),
                     ("02_電子地圖影像", "emap_EMAPX99_TWD97.png", emap)]:
+    msp.add_image(doc.add_image_def(filename=f, size_in_pixel=img.size), insert=(E0, N0),
+                  size_in_units=(E1 - E0, N1 - N0), dxfattribs={"layer": lay})
+for lay, f, img, _lyr_code in EXTRA_OVERLAYS:
+    add_plot_layer(doc, lay, color=8)
+    doc.layers.get(lay).off()
     msp.add_image(doc.add_image_def(filename=f, size_in_pixel=img.size), insert=(E0, N0),
                   size_in_units=(E1 - E0, N1 - N0), dxfattribs={"layer": lay})
 def orient(P, ccw):
@@ -194,7 +234,10 @@ tag_plot_style(doc)
 doc.saveas(fn)
 json.dump({"name": A.name, "lat": A.lat, "lon": A.lon, "crs": "EPSG:3826", "center_E": CE, "center_N": CN,
            "E0": E0, "N0": N0, "E1": E1, "N1": N1, "res_m": RES, "scale": A.scale, "osm_ok": osm_ok,
+           "native_3826": bool(A.native_3826),
            "bldg_source": BSRC_NOTE, "road_smooth_max_dev_m": round(SMOOTH_DEV, 3), "admin": ADMIN,
+           "land_use": LAND_USE, "webmap_url_dmaps": WEBMAP_URL,
+           "overlays": [{"layer": c, "dxf_layer": l, "file": f} for l, f, _, c in EXTRA_OVERLAYS],
            "counts": {"road_edges": len(road_edges), "road_lots": len(road_lots), "parcels": len(parcels),
                       "buildings": len(buildings), "water": len(waters), "osm_roads": len(roads)}, "dxf": os.path.basename(fn)},
           open(os.path.join(OUT, "basemap_meta.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)

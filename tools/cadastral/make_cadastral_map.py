@@ -31,9 +31,12 @@ from shapely.geometry import Polygon, Point, box as shp_box
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.dirname(HERE)
-sys.path[:0] = [TOOLS, os.path.join(TOOLS, "a3_sheet"), os.path.join(TOOLS, "acad")]
+sys.path[:0] = [TOOLS, os.path.join(TOOLS, "a3_sheet"), os.path.join(TOOLS, "acad"),
+                os.path.join(TOOLS, "site_basemap")]
 from drawing_rules import (H_BODY, H_NOTE, H_TITLE, model_h,
                            require_standard_scale, add_plot_layer, tag_plot_style)
+import nlsc
+import nlsc_services
 
 ARCGIS = "https://lohas.taichung.gov.tw/arcgis168/rest/services/Dynamic3857"
 SHP_BLDG = Path(os.environ.get("CIVIL_AI_BLDG_SHP")
@@ -57,10 +60,14 @@ L_CENTER = "41_中心點"
 
 # ----------------------------------------------------------------------------- 基本工具
 def get_json(url, params, tries=3, timeout=90):
+    req_params = dict(params)
+    tok = os.environ.get("CIVIL_AI_LOHAS_TOKEN", "").strip()
+    if tok and "token" not in req_params:
+        req_params["token"] = tok
     last = None
     for k in range(tries):
         try:
-            r = requests.get(url, params=params, timeout=timeout, verify=False,
+            r = requests.get(url, params=req_params, timeout=timeout, verify=False,
                              headers={"User-Agent": "Mozilla/5.0 (civil-design-agent)"})
             j = r.json()
             if "error" in j:
@@ -487,11 +494,153 @@ def build_sheet(doc, E, N, A, adm, center_p, n_parcel, n_bldg):
     fill("圖序", "1/1", dx=14.0)
 
 
+def _build_fallback_nlsc(A, E, N, adm, land_use, web_url, need_w, need_h):
+    """臺中市開放向量地籍異常或非臺中市區域時，改用 NLSC 免申請圖資（正射＋公有地地籍＋段籍＋選配圖層）產出暫代套繪圖。"""
+    os.makedirs(A.out, exist_ok=True)
+    short = (A.name or ("%s%s暫代地籍套繪圖" % (adm.get("townName", ""), adm.get("villageName", "")))).replace("/", "_").replace("\\", "_")
+    half_w = max(A.radius + 8.0, need_w / 2.0 + 4.0) if not A.model_only else (A.radius + 8.0)
+    half_h = max(A.radius + 8.0, need_h / 2.0 + 4.0) if not A.model_only else (A.radius + 8.0)
+    E0, E1, N0, N1 = E - half_w, E + half_w, N - half_h, N + half_h
+    res = 0.20 if max(half_w, half_h) <= 60 else 0.30
+
+    ortho_key = "photo3826" if A.native_3826 else "photo2"
+    ortho, ortho_sp = nlsc.fetch_preset(ortho_key, E0, N0, E1, N1, res)
+    land_pub, _ = nlsc.fetch_preset("land_opendata", E0, N0, E1, N1, res)
+    land_sect, _ = nlsc.fetch_preset("landsect", E0, N0, E1, N1, res)
+
+    f_ortho = short + "_ortho_TWD97.jpg"
+    f_land = short + "_land_opendata_TWD97.png"
+    f_sect = short + "_landsect_TWD97.png"
+    ortho.convert("RGB").save(os.path.join(A.out, f_ortho), quality=92)
+    land_pub.save(os.path.join(A.out, f_land))
+    land_sect.save(os.path.join(A.out, f_sect))
+
+    extra_imgs = []
+    if A.overlays:
+        for ov in [x.strip() for x in A.overlays.split(",") if x.strip()]:
+            try:
+                im, sp = nlsc.fetch_preset(ov, E0, N0, E1, N1, res)
+                fn = f"{short}_{sp['layer']}_TWD97{sp['ext']}"
+                p = os.path.join(A.out, fn)
+                if sp["ext"] == ".jpg":
+                    im.convert("RGB").save(p, quality=90)
+                else:
+                    im.save(p)
+                extra_imgs.append((sp["dxf_layer"], fn, im, sp["layer"]))
+            except Exception as ex:
+                print("額外圖層略過", ov, ex)
+
+    blds = []
+    if SHP_BLDG.exists():
+        try:
+            blds = fetch_buildings((E0, N0, E1, N1))
+        except Exception as ex:
+            print("建物 SHP 讀取略過：", ex)
+
+    doc = ezdxf.new("R2018", setup=True) if A.model_only else ezdxf.readfile(TEMPLATE)
+    doc.header["$INSUNITS"] = 6
+    doc.header["$MEASUREMENT"] = 1
+    st = doc.styles.get("TOMO") if "TOMO" in doc.styles else doc.styles.add("TOMO", font="gbenor.shx")
+    st.dxf.font = "gbenor.shx"
+    st.dxf.bigfont = "CHINA1.SHX"
+    ensure_linetypes(doc)
+
+    add_plot_layer(doc, "00_正射影像_NLSC", 8)
+    add_plot_layer(doc, "01_公有地地籍影像", 8)
+    add_plot_layer(doc, "03_段籍圖影像_NLSC", 8)
+    add_plot_layer(doc, L_BLDG, 4)
+    add_plot_layer(doc, L_BHATCH, 8)
+    add_plot_layer(doc, L_RANGE, 5)
+    add_plot_layer(doc, L_CENTER, 6)
+    add_plot_layer(doc, "90_圖面說明", 7)
+
+    msp = doc.modelspace()
+    for lay, fn, im in [("00_正射影像_NLSC", f_ortho, ortho),
+                        ("01_公有地地籍影像", f_land, land_pub),
+                        ("03_段籍圖影像_NLSC", f_sect, land_sect)]:
+        msp.add_image(doc.add_image_def(filename=fn, size_in_pixel=im.size),
+                      insert=(E0, N0), size_in_units=(E1 - E0, N1 - N0), dxfattribs={"layer": lay})
+    for lay, fn, im, _ in extra_imgs:
+        add_plot_layer(doc, lay, 8)
+        doc.layers.get(lay).off()
+        msp.add_image(doc.add_image_def(filename=fn, size_in_pixel=im.size),
+                      insert=(E0, N0), size_in_units=(E1 - E0, N1 - N0), dxfattribs={"layer": lay})
+
+    for ring in blds:
+        pts = [(x, y) for x, y in ring]
+        msp.add_lwpolyline(pts, close=True, dxfattribs={"layer": L_BLDG})
+        h = msp.add_hatch(color=8, dxfattribs={"layer": L_BHATCH})
+        h.set_pattern_fill("ANSI31", color=8, scale=5.0)
+        h.paths.add_polyline_path(pts, is_closed=True)
+
+    msp.add_circle((E, N), A.radius, dxfattribs={"layer": L_RANGE, "linetype": "DASHED"})
+    cc = A.radius * 0.04
+    msp.add_line((E - cc, N), (E + cc, N), dxfattribs={"layer": L_CENTER})
+    msp.add_line((E, N - cc), (E, N + cc), dxfattribs={"layer": L_CENTER})
+    msp.add_circle((E, N), cc * 0.55, dxfattribs={"layer": L_CENTER})
+
+    if A.model_only:
+        th = model_h(H_BODY, A.scale)
+        lu_txt = " / ".join(x for x in (land_use.get("Lname_C1", ""), land_use.get("Lname_C2", ""), land_use.get("Lname_C3", "")) if x)
+        note = (
+            f"{short}（NLSC 免申請圖資暫代版，僅模型空間）\\P"
+            f"中心 TWD97 E={E:.3f}, N={N:.3f}（R={A.radius:g}m）；行政區 {adm.get('ctyName','')}{adm.get('townName','')}{adm.get('villageName','')}\\P"
+            f"底圖：{ortho_sp['layer']}＋LAND_OPENDATA（僅公有地）＋LANDSECT（段界）；國土利用：{lu_txt or '未查得'}\\P"
+            "注意：不含私有地完整向量界線與地號，僅供規劃參考，不得作為產權或鑑界依據。"
+        )
+        msp.add_mtext(note, dxfattribs={"layer": "90_圖面說明", "style": "TOMO",
+                                        "char_height": th, "insert": (E0, N0 - th * 1.6), "width": E1 - E0})
+    else:
+        build_sheet(doc, E, N, A, adm, None, 0, len(blds))
+
+    tag_plot_style(doc)
+    dxf_path = os.path.join(A.out, short + ".dxf")
+    doc.saveas(dxf_path)
+    errs = ezdxf.readfile(dxf_path).audit().errors
+
+    meta = {
+        "mode": "fallback_nlsc",
+        "model_only": bool(A.model_only),
+        "center": {"lat": A.lat, "lon": A.lon, "E": round(E, 3), "N": round(N, 3)},
+        "admin": adm, "land_use": land_use, "webmap_url_dmaps": web_url,
+        "radius_m": A.radius, "scale": A.scale, "buildings": len(blds),
+        "overlays": [{"layer": c, "dxf_layer": l, "file": fn} for l, fn, _, c in extra_imgs],
+        "source": {
+            "ortho": f"NLSC {ortho_sp['layer']} ({ortho_sp['source']})",
+            "cadastral_public": "NLSC WMTS LAND_OPENDATA（僅公有地）",
+            "section_raster": "NLSC WMTS LANDSECT（段籍外圍圖）",
+            "building": str(SHP_BLDG) if SHP_BLDG.exists() else None,
+        },
+        "limitations": [
+            "採 NLSC 免申請圖資暫代模式，不含私有地完整向量地籍界線與地號",
+            "僅供規劃參考，不得作為產權、鑑界或建築線指定依據",
+        ],
+        "generated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "audit_errors": len(errs),
+    }
+    io.open(os.path.join(A.out, short + "_meta.json"), "w", encoding="utf-8").write(
+        json.dumps(meta, ensure_ascii=False, indent=2))
+    print("OK [fallback_nlsc] audit %d｜建物 %d｜DXF %s" % (len(errs), len(blds), dxf_path))
+
+    if A.publish:
+        from acc import publish, to_dwg
+        if A.model_only:
+            dwg_path = os.path.splitext(dxf_path)[0] + ".dwg"
+            to_dwg(dxf_path, dwg_path)
+            print("PUBLISH DWG (model-only)", dwg_path)
+        else:
+            r = publish(dxf_path, pdf=True)
+            print("PUBLISH", r)
+    return dxf_path
+
+
 # ----------------------------------------------------------------------------- 主流程
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--lat", type=float, required=True)
-    ap.add_argument("--lon", type=float, required=True)
+    ap.add_argument("--lat", type=float, default=None)
+    ap.add_argument("--lon", type=float, default=None)
+    ap.add_argument("--road-cross", default=None,
+                    help="改以 NLSC 官方交叉路口定位，格式「縣市,鄉鎮區,路名,交叉路名」（可省略 --lat/--lon）")
     ap.add_argument("--radius", type=float, default=50.0, help="套繪半徑（m），預設 50")
     ap.add_argument("--scale", type=int, default=500)
     ap.add_argument("--name", default="", help="圖名／檔名（預設由行政區與段名自動組）")
@@ -500,15 +649,38 @@ def main():
     ap.add_argument("--designer", default="")
     ap.add_argument("--drafter", default="Cindy（AI）")
     ap.add_argument("--sheet-no", default="C-01")
-    ap.add_argument("--publish", action="store_true", help="另存 DWG 並由 AutoCAD 出 PDF")
+    ap.add_argument("--model-only", action="store_true", help="僅繪製於模型空間（不套 A3 圖紙空間）")
+    ap.add_argument("--fallback-nlsc", action="store_true", help="強制改用 NLSC 免申請圖資（正射＋公有地＋段籍）")
+    ap.add_argument("--auto-fallback", action="store_true", help="臺中向量地籍服務失敗時自動改用 NLSC 免申請圖資")
+    ap.add_argument("--native-3826", action="store_true", help="暫代模式下正射影像改用 PHOTO3826 原生 TWD97 圖磚")
+    ap.add_argument("--overlays", default="", help="暫代模式額外疊加 NLSC 圖層（逗號分隔，如 slope30,contour,TOPO01K_B24）")
+    ap.add_argument("--publish", action="store_true", help="另存 DWG 並由 AutoCAD/OpenCADStudio 出 PDF")
     ap.add_argument("--check", action="store_true", help="跑 check_delivery.py 品管")
     A = ap.parse_args()
+
+    if A.road_cross and (A.lat is None or A.lon is None):
+        parts = [p.strip() for p in A.road_cross.split(",") if p.strip()]
+        if len(parts) < 3:
+            ap.error("--road-cross 格式須為「縣市,鄉鎮區,路名[,交叉路名]」")
+        rc = nlsc_services.find_intersection(parts[0], parts[1], parts[2], parts[3] if len(parts) > 3 else None)
+        if not rc["matches"]:
+            raise SystemExit("NLSC 查無交叉路口：" + A.road_cross)
+        A.lat, A.lon = rc["matches"][0]["lat"], rc["matches"][0]["lon"]
+        print("NLSC 路口定位：%s → (%.7f, %.7f)" % (rc["matches"][0]["name"], A.lat, A.lon))
+    if A.lat is None or A.lon is None:
+        ap.error("必須提供 --lat 與 --lon，或改用 --road-cross")
 
     require_standard_scale(A.scale)
     K = A.scale / 1000.0
 
     E, N = to_twd97(A.lat, A.lon)
     adm = admin_of(A.lat, A.lon)
+    land_use = {}
+    try:
+        land_use = nlsc_services.land_use_query(A.lat, A.lon)
+    except Exception:
+        pass
+    web_url = nlsc_services.webmap_url(A.lat, A.lon, zoom=18, basemap="PHOTO2_B", overlay="DMAPS")
 
     MAPW, MAPH = CX - X0, Y1 - (Y0 + BAND)
     need_w, need_h = MAPW * K, MAPH * K
@@ -518,8 +690,19 @@ def main():
           % (E, N, adm.get("ctyName", ""), adm.get("townName", ""), adm.get("villageName", "")))
     print("視口 %.1fx%.1f mm → 模型 %.1fx%.1f m；抓取半徑 %.0f m" % (MAPW, MAPH, need_w, need_h, fetch_d))
 
-    feats = fetch_parcels(E, N, fetch_d)
-    sects = fetch_sections(E, N, fetch_d)
+    if A.fallback_nlsc:
+        _build_fallback_nlsc(A, E, N, adm, land_use, web_url, need_w, need_h)
+        return
+
+    try:
+        feats = fetch_parcels(E, N, fetch_d)
+        sects = fetch_sections(E, N, fetch_d)
+    except Exception as ex:
+        if A.auto_fallback:
+            print("⚠ 臺中向量地籍查詢失敗（%s），自動切換 NLSC 免申請暫代模式" % ex)
+            _build_fallback_nlsc(A, E, N, adm, land_use, web_url, need_w, need_h)
+            return
+        raise
     blds = fetch_buildings((E - fetch_d, N - fetch_d, E + fetch_d, N + fetch_d))
     print("坵塊 %d 筆、段籍 %d 筆、建物 %d 筆" % (len(feats), len(sects), len(blds)))
     if not feats:
